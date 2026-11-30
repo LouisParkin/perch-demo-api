@@ -261,15 +261,20 @@ func TestCreatingALinkRejectsAMalformedBody(t *testing.T) {
 }
 
 func TestCreatingALinkRejectsAnOversizedBody(t *testing.T) {
-	body := `{"target":"https://example.com/` + strings.Repeat("a", 64<<10) + `"}`
+	for name, body := range map[string]string{
+		"oversized object":                       `{"target":"https://example.com/` + strings.Repeat("a", 64<<10) + `"}`,
+		"valid object then oversized whitespace": `{"target":"https://example.com"}` + strings.Repeat(" ", 64<<10),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := do(t, shortlinks.NewHandler(), http.MethodPost, "/links", body)
 
-	rec := do(t, shortlinks.NewHandler(), http.MethodPost, "/links", body)
-
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("status = %d, want 413", rec.Code)
-	}
-	if got := decode(t, rec)["error"]; got == nil || got == "" {
-		t.Errorf("want a JSON error message, got body %q", rec.Body.String())
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status = %d, want 413", rec.Code)
+			}
+			if got := decode(t, rec)["error"]; got == nil || got == "" {
+				t.Errorf("want a JSON error message, got body %q", rec.Body.String())
+			}
+		})
 	}
 }
 
