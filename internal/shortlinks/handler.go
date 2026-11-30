@@ -74,8 +74,13 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	dec.DisallowUnknownFields()
 	err := dec.Decode(&req)
-	if err == nil && dec.Decode(&struct{}{}) != io.EOF {
-		err = errors.New("trailing data")
+	if err == nil {
+		switch extra := dec.Decode(&struct{}{}); {
+		case extra == nil:
+			err = errors.New("trailing data")
+		case extra != io.EOF:
+			err = extra
+		}
 	}
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
