@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/LouisParkin/perch-demo-api/internal/shortlinks"
@@ -289,5 +291,209 @@ func TestAHeadRequestIsNotAVisit(t *testing.T) {
 
 	if visits := decode(t, do(t, h, http.MethodGet, "/links/"+code, ""))["visits"]; visits != float64(0) {
 		t.Errorf("visits after a HEAD request = %v, want 0", visits)
+	}
+}
+
+func doFrom(t *testing.T, h http.Handler, remoteAddr, method, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, path, nil)
+	req.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func visitsOf(t *testing.T, h http.Handler, code string) float64 {
+	t.Helper()
+	v, _ := decode(t, do(t, h, http.MethodGet, "/links/"+code, ""))["visits"].(float64)
+	return v
+}
+
+// useUpBudget makes 60 allowed GETs from addr and checks the 61st is refused.
+func useUpBudget(t *testing.T, h http.Handler, addr, code string) {
+	t.Helper()
+	for i := 1; i <= 60; i++ {
+		rec := doFrom(t, h, addr, http.MethodGet, "/"+code)
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://example.com" {
+			t.Fatalf("%s request %d = %d to %q, want 302 to the Target", addr, i, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+	if rec := doFrom(t, h, addr, http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("%s request 61 = %d, want 429", addr, rec.Code)
+	}
+}
+
+func TestEachClientHasItsOwnRateLimit(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+
+	useUpBudget(t, h, "192.0.2.1:1234", code)
+	useUpBudget(t, h, "198.51.100.7:1234", code)
+
+	if rec := doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("Client A after B went over = %d, want 429", rec.Code)
+	}
+}
+
+func TestTheSameIPOnDifferentPortsSharesOneRateLimit(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+
+	for i := range 60 {
+		doFrom(t, h, "192.0.2.1:"+strconv.Itoa(1000+i), http.MethodGet, "/"+code)
+	}
+	if rec := doFrom(t, h, "192.0.2.1:9999", http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("status on a new port = %d, want 429", rec.Code)
+	}
+}
+
+func TestForwardingHeadersDoNotChangeTheClient(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+
+	send := func(i int) int {
+		req := httptest.NewRequest(http.MethodGet, "/"+code, nil)
+		req.RemoteAddr = "192.0.2.1:1234"
+		req.Header.Set("X-Forwarded-For", "203.0.113."+strconv.Itoa(i%250))
+		req.Header.Set("X-Real-IP", "203.0.113."+strconv.Itoa(i%250))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for i := range 60 {
+		if got := send(i); got != http.StatusFound {
+			t.Fatalf("request %d = %d, want 302", i+1, got)
+		}
+	}
+	if got := send(61); got != http.StatusTooManyRequests {
+		t.Errorf("request 61 with a new forwarding header = %d, want 429", got)
+	}
+}
+
+func TestAnIPv6ClientIsSeparateFromIPv4(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+
+	useUpBudget(t, h, "192.0.2.1:1234", code)
+	useUpBudget(t, h, "[2001:db8::1]:1234", code)
+}
+
+func TestARefusedRequestIsAJSONError(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	useUpBudget(t, h, "192.0.2.1:1234", code)
+
+	rec := doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Errorf("Location = %q, want none", got)
+	}
+	if got := decode(t, rec)["error"]; got != "too many requests" {
+		t.Errorf("error = %v, want \"too many requests\"", got)
+	}
+}
+
+func TestRefusedRequestsAreNotVisits(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+
+	useUpBudget(t, h, "192.0.2.1:1234", code)
+	for range 9 {
+		if rec := doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", rec.Code)
+		}
+	}
+	if v := visitsOf(t, h, code); v != 60 {
+		t.Errorf("visits after one Client went over = %v, want 60", v)
+	}
+
+	useUpBudget(t, h, "198.51.100.7:1234", code)
+	if v := visitsOf(t, h, code); v != 120 {
+		t.Errorf("visits after two Clients went over = %v, want 120", v)
+	}
+}
+
+func TestHeadAndUnknownCodesUseUpTheRateLimit(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	addr := "192.0.2.1:1234"
+
+	for range 30 {
+		if rec := doFrom(t, h, addr, http.MethodHead, "/"+code); rec.Code != http.StatusFound {
+			t.Fatalf("HEAD = %d, want 302", rec.Code)
+		}
+		if rec := doFrom(t, h, addr, http.MethodGet, "/nope123"); rec.Code != http.StatusNotFound {
+			t.Fatalf("unknown Code = %d, want 404", rec.Code)
+		}
+	}
+	if rec := doFrom(t, h, addr, http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("GET after 60 other requests = %d, want 429", rec.Code)
+	}
+	if rec := doFrom(t, h, addr, http.MethodHead, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("refused HEAD = %d, want 429", rec.Code)
+	}
+	if v := visitsOf(t, h, code); v != 0 {
+		t.Errorf("visits = %v, want 0", v)
+	}
+}
+
+func TestOtherRoutesAreNotRateLimited(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	addr := "192.0.2.1:1234"
+	useUpBudget(t, h, addr, code)
+
+	req := httptest.NewRequest(http.MethodPost, "/links", strings.NewReader(`{"target":"https://example.org"}`))
+	req.RemoteAddr = addr
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Errorf("POST /links = %d, want 201", rec.Code)
+	}
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodGet, "/links/" + code, http.StatusOK},
+		{http.MethodGet, "/health", http.StatusOK},
+		{http.MethodGet, "/links/", http.StatusNotFound},
+		{http.MethodDelete, "/links", http.StatusMethodNotAllowed},
+	} {
+		if rec := doFrom(t, h, addr, tc.method, tc.path); rec.Code != tc.status {
+			t.Errorf("%s %s = %d, want %d", tc.method, tc.path, rec.Code, tc.status)
+		}
+	}
+}
+
+func TestConcurrentRequestsFromOneClientGetExactlyTheRateLimit(t *testing.T) {
+	h := shortlinks.NewHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+
+	var wg sync.WaitGroup
+	var found, refused atomic.Int32
+	for range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			switch doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code).Code {
+			case http.StatusFound:
+				found.Add(1)
+			case http.StatusTooManyRequests:
+				refused.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if found.Load() != 60 || refused.Load() != 140 {
+		t.Errorf("302s = %d, 429s = %d, want 60 and 140", found.Load(), refused.Load())
+	}
+	if v := visitsOf(t, h, code); v != 60 {
+		t.Errorf("visits = %v, want 60", v)
 	}
 }

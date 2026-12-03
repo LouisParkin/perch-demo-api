@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sync"
+	"time"
 )
 
 const maxBodyBytes = 16 << 10
@@ -20,15 +22,52 @@ type link struct {
 	Visits int    `json:"visits"`
 }
 
+const (
+	rateLimit       = 60
+	rateLimitWindow = time.Minute
+)
+
+// clientWindow is one Client's fixed Rate Limit window.
+type clientWindow struct {
+	start time.Time
+	count int
+}
+
 type server struct {
-	mu    sync.Mutex
-	links map[string]*link
+	mu      sync.Mutex
+	links   map[string]*link
+	clients map[string]*clientWindow
+}
+
+// clientOf returns the Client of a request: the host of its direct remote
+// address, or the whole address if it has no port. Forwarding headers are ignored.
+func clientOf(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// allow reports whether the Client may make another request under the Rate
+// Limit, and records the request if so. Callers must hold s.mu.
+func (s *server) allow(client string, now time.Time) bool {
+	w, ok := s.clients[client]
+	if !ok || !now.Before(w.start.Add(rateLimitWindow)) {
+		s.clients[client] = &clientWindow{start: now, count: 1}
+		return true
+	}
+	if w.count < rateLimit {
+		w.count++
+		return true
+	}
+	return false
 }
 
 // NewHandler returns the HTTP handler for the shortlinks API, backed by an
 // in-memory store (see docs/adr/0001-in-memory-store.md).
 func NewHandler() http.Handler {
-	s := &server{links: map[string]*link{}}
+	s := &server{links: map[string]*link{}, clients: map[string]*clientWindow{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -126,6 +165,11 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) visit(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	if !s.allow(clientOf(r), time.Now()) {
+		s.mu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "too many requests")
+		return
+	}
 	l, ok := s.links[r.PathValue("code")]
 	var target string
 	if ok {
