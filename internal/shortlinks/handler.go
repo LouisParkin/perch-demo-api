@@ -59,17 +59,17 @@ func clientOf(r *http.Request) string {
 func (s *server) allow(client string, now time.Time) (bool, int) {
 	w, ok := s.clients[client]
 	if !ok && len(s.clients) >= maxClients {
-		earliest := now.Add(rateLimitWindow)
+		earliestEnd := now.Add(rateLimitWindow)
 		for c, cw := range s.clients {
 			end := cw.start.Add(rateLimitWindow)
 			if !now.Before(end) {
 				delete(s.clients, c)
-			} else if end.Before(earliest) {
-				earliest = end
+			} else if end.Before(earliestEnd) {
+				earliestEnd = end
 			}
 		}
 		if len(s.clients) >= maxClients {
-			return false, secondsUntil(earliest, now)
+			return false, secondsUntil(earliestEnd, now)
 		}
 	}
 	if !ok || !now.Before(w.start.Add(rateLimitWindow)) {

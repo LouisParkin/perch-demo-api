@@ -408,6 +408,8 @@ func TestRefusedRequestsAreNotVisits(t *testing.T) {
 	for range 9 {
 		if rec := doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("status = %d, want 429", rec.Code)
+		} else if loc := rec.Header().Get("Location"); loc != "" {
+			t.Fatalf("refused request has Location %q, want none", loc)
 		}
 	}
 	if v := visitsOf(t, h, code); v != 60 {
