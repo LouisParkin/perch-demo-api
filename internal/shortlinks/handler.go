@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -37,6 +38,7 @@ type server struct {
 	mu      sync.Mutex
 	links   map[string]*link
 	clients map[string]*clientWindow
+	now     func() time.Time
 }
 
 // clientOf returns the Client of a request: the host of its direct remote
@@ -50,24 +52,39 @@ func clientOf(r *http.Request) string {
 }
 
 // allow reports whether the Client may make another request under the Rate
-// Limit, and records the request if so. Callers must hold s.mu.
-func (s *server) allow(client string, now time.Time) bool {
+// Limit, and records the request if so. If not, it also returns the whole
+// seconds left in the Client's window, rounded up, at least 1.
+// Callers must hold s.mu.
+func (s *server) allow(client string, now time.Time) (bool, int) {
 	w, ok := s.clients[client]
 	if !ok || !now.Before(w.start.Add(rateLimitWindow)) {
 		s.clients[client] = &clientWindow{start: now, count: 1}
-		return true
+		return true, 0
 	}
 	if w.count < rateLimit {
 		w.count++
-		return true
+		return true, 0
 	}
-	return false
+	left := w.start.Add(rateLimitWindow).Sub(now)
+	secs := int((left + time.Second - 1) / time.Second)
+	return false, max(secs, 1)
+}
+
+// Option configures NewHandler.
+type Option func(*server)
+
+// WithClock supplies the clock used by the Rate Limit. It defaults to time.Now.
+func WithClock(now func() time.Time) Option {
+	return func(s *server) { s.now = now }
 }
 
 // NewHandler returns the HTTP handler for the shortlinks API, backed by an
 // in-memory store (see docs/adr/0001-in-memory-store.md).
-func NewHandler() http.Handler {
-	s := &server{links: map[string]*link{}, clients: map[string]*clientWindow{}}
+func NewHandler(opts ...Option) http.Handler {
+	s := &server{links: map[string]*link{}, clients: map[string]*clientWindow{}, now: time.Now}
+	for _, opt := range opts {
+		opt(s)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -165,8 +182,9 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) visit(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	if !s.allow(clientOf(r), time.Now()) {
+	if ok, retryAfter := s.allow(clientOf(r), s.now()); !ok {
 		s.mu.Unlock()
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		writeError(w, http.StatusTooManyRequests, "too many requests")
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/LouisParkin/perch-demo-api/internal/shortlinks"
 )
@@ -495,5 +496,89 @@ func TestConcurrentRequestsFromOneClientGetExactlyTheRateLimit(t *testing.T) {
 	}
 	if v := visitsOf(t, h, code); v != 60 {
 		t.Errorf("visits = %v, want 60", v)
+	}
+}
+
+// fakeClock is a clock the test moves by hand; requests are made one at a time.
+type fakeClock struct{ now time.Time }
+
+func (c *fakeClock) Now() time.Time          { return c.now }
+func (c *fakeClock) advance(d time.Duration) { c.now = c.now.Add(d) }
+
+func newClockedHandler() (http.Handler, *fakeClock) {
+	c := &fakeClock{now: time.Date(2026, 1, 1, 12, 0, 30, 0, time.UTC)}
+	return shortlinks.NewHandler(shortlinks.WithClock(c.Now)), c
+}
+
+func retryAfter(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+	return rec.Header().Get("Retry-After")
+}
+
+func TestRetryAfterIsTheWholeSecondsLeftInTheClientsWindow(t *testing.T) {
+	for _, tc := range []struct {
+		after time.Duration
+		want  string
+	}{
+		{0, "60"},
+		{29800 * time.Millisecond, "31"},
+		{59500 * time.Millisecond, "1"},
+	} {
+		h, clock := newClockedHandler()
+		code := createLink(t, h, `{"target":"https://example.com"}`)
+		useUpBudget(t, h, "192.0.2.1:1234", code)
+		clock.advance(tc.after)
+
+		rec := doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code)
+		if got := retryAfter(t, rec); got != tc.want {
+			t.Errorf("Retry-After at +%v = %q, want %q", tc.after, got, tc.want)
+		}
+	}
+}
+
+func TestRetryAfterDependsOnTheClientsOwnWindow(t *testing.T) {
+	h, clock := newClockedHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	useUpBudget(t, h, "192.0.2.1:1234", code)
+	clock.advance(20 * time.Second)
+	useUpBudget(t, h, "198.51.100.7:1234", code)
+
+	a := retryAfter(t, doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code))
+	b := retryAfter(t, doFrom(t, h, "198.51.100.7:1234", http.MethodGet, "/"+code))
+	if a != "40" || b != "60" {
+		t.Errorf("Retry-After A=%q B=%q, want 40 and 60", a, b)
+	}
+}
+
+func TestAWindowThatHasPassedStartsAFreshBudget(t *testing.T) {
+	h, clock := newClockedHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	useUpBudget(t, h, "192.0.2.1:1234", code)
+
+	clock.advance(59*time.Second + 999*time.Millisecond)
+	if rec := doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("just before the window ends: status = %d, want 429", rec.Code)
+	}
+	clock.advance(time.Millisecond)
+	// The window is anchored at the Client's first request (12:00:30), not a minute boundary.
+	useUpBudget(t, h, "192.0.2.1:1234", code)
+	if got := visitsOf(t, h, code); got != 120 {
+		t.Errorf("visits = %v, want 120", got)
+	}
+}
+
+func TestAllowedRequestsHaveNoRetryAfter(t *testing.T) {
+	h, _ := newClockedHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+
+	rec := doFrom(t, h, "192.0.2.1:1234", http.MethodGet, "/"+code)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After = %q, want none", got)
 	}
 }
