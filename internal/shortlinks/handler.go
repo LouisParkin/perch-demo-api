@@ -26,6 +26,7 @@ type link struct {
 const (
 	rateLimit       = 60
 	rateLimitWindow = time.Minute
+	maxClients      = 10000
 )
 
 // clientWindow is one Client's fixed Rate Limit window.
@@ -57,6 +58,20 @@ func clientOf(r *http.Request) string {
 // Callers must hold s.mu.
 func (s *server) allow(client string, now time.Time) (bool, int) {
 	w, ok := s.clients[client]
+	if !ok && len(s.clients) >= maxClients {
+		earliest := now.Add(rateLimitWindow)
+		for c, cw := range s.clients {
+			end := cw.start.Add(rateLimitWindow)
+			if !now.Before(end) {
+				delete(s.clients, c)
+			} else if end.Before(earliest) {
+				earliest = end
+			}
+		}
+		if len(s.clients) >= maxClients {
+			return false, secondsUntil(earliest, now)
+		}
+	}
 	if !ok || !now.Before(w.start.Add(rateLimitWindow)) {
 		s.clients[client] = &clientWindow{start: now, count: 1}
 		return true, 0
@@ -65,9 +80,13 @@ func (s *server) allow(client string, now time.Time) (bool, int) {
 		w.count++
 		return true, 0
 	}
-	left := w.start.Add(rateLimitWindow).Sub(now)
-	secs := int((left + time.Second - 1) / time.Second)
-	return false, max(secs, 1)
+	return false, secondsUntil(w.start.Add(rateLimitWindow), now)
+}
+
+// secondsUntil returns the whole seconds from now to end, rounded up, at least 1.
+func secondsUntil(end, now time.Time) int {
+	left := end.Sub(now)
+	return max(int((left+time.Second-1)/time.Second), 1)
 }
 
 // Option configures NewHandler.

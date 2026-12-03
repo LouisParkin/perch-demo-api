@@ -2,6 +2,7 @@ package shortlinks_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -567,6 +568,79 @@ func TestAWindowThatHasPassedStartsAFreshBudget(t *testing.T) {
 	useUpBudget(t, h, "192.0.2.1:1234", code)
 	if got := visitsOf(t, h, code); got != 120 {
 		t.Errorf("visits = %v, want 120", got)
+	}
+}
+
+// fillClients makes one request from each of 10,000 distinct Clients so the
+// table is full of live Clients. The first Client's window starts at the
+// clock's current time; the other 9,999 start 10 s later.
+func fillClients(t *testing.T, h http.Handler, clock *fakeClock, code string) {
+	t.Helper()
+	for i := range 10000 {
+		if i == 1 {
+			clock.advance(10 * time.Second)
+		}
+		rec := doFrom(t, h, clientAddr(i), http.MethodGet, "/"+code)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("Client %d = %d, want 302", i, rec.Code)
+		}
+	}
+}
+
+func clientAddr(i int) string {
+	return fmt.Sprintf("10.%d.%d.%d:1000", i>>16&255, i>>8&255, i&255)
+}
+
+func TestANewClientIsRefusedWhenTheTableIsFull(t *testing.T) {
+	h, clock := newClockedHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	fillClients(t, h, clock, code)
+	clock.advance(10 * time.Second) // 20 s after the earliest window began
+
+	rec := doFrom(t, h, "203.0.113.9:1000", http.MethodGet, "/"+code)
+	if got := retryAfter(t, rec); got != "40" {
+		t.Errorf("Retry-After = %q, want 40 (earliest window ends 60 s after it began)", got)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", got)
+	}
+	if got := rec.Header().Get("Location"); got != "" {
+		t.Errorf("Location = %q, want none", got)
+	}
+	if got := decode(t, rec)["error"]; got != "too many requests" {
+		t.Errorf("error = %v, want \"too many requests\"", got)
+	}
+	if v := visitsOf(t, h, code); v != 10000 {
+		t.Errorf("visits = %v, want 10000", v)
+	}
+}
+
+func TestATrackedClientIsServedWhileTheTableIsFull(t *testing.T) {
+	h, clock := newClockedHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	fillClients(t, h, clock, code)
+
+	if rec := doFrom(t, h, "203.0.113.9:1000", http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("new Client = %d, want 429", rec.Code)
+	}
+	for i := 2; i <= 60; i++ {
+		if rec := doFrom(t, h, clientAddr(0), http.MethodGet, "/"+code); rec.Code != http.StatusFound {
+			t.Fatalf("tracked Client request %d = %d, want 302", i, rec.Code)
+		}
+	}
+	if rec := doFrom(t, h, clientAddr(0), http.MethodGet, "/"+code); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("tracked Client request 61 = %d, want 429", rec.Code)
+	}
+}
+
+func TestExpiredClientsAreEvictedToAdmitANewClient(t *testing.T) {
+	h, clock := newClockedHandler()
+	code := createLink(t, h, `{"target":"https://example.com"}`)
+	fillClients(t, h, clock, code)
+
+	clock.advance(time.Minute)
+	if rec := doFrom(t, h, "203.0.113.9:1000", http.MethodGet, "/"+code); rec.Code != http.StatusFound {
+		t.Errorf("new Client after the windows passed = %d, want 302", rec.Code)
 	}
 }
 
