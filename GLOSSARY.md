@@ -17,5 +17,13 @@ The absolute http or https URL a **Link** leads to.
 _Avoid_: destination, long URL
 
 **Visit**:
-One time someone follows a **Link**'s **Code** and is redirected to its **Target**. Automated checks that only inspect the redirect are not Visits.
+One time someone follows a **Link**'s **Code** and is redirected to its **Target**. Automated checks that only inspect the redirect are not Visits, and neither are requests refused by the **Rate Limit**.
 _Avoid_: click, hit
+
+**Client**:
+The IP address a request arrives from directly, as seen by the service. Forwarding headers play no part in who the Client is.
+_Avoid_: user, caller, visitor
+
+**Rate Limit**:
+The most requests a single **Client** may make to follow **Codes** within one minute, measured from that **Client**'s first such request. Requests over the Rate Limit are refused rather than redirected.
+_Avoid_: throttle, quota
