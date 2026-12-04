@@ -11,6 +11,8 @@ A small link shortener, **Shortlinks**, that serves as the demo Project for [Per
 | `GET /links/{code}` | The Link's Code, Target and Visit count. |
 | `GET /health` | `{"status":"ok"}`. |
 
+`GET /{code}` is limited to 60 requests per minute per client IP. Requests over the limit get `429` with `Retry-After` and are not counted as Visits ([ADR 0002](docs/adr/0002-per-client-fixed-window-rate-limit.md)).
+
 Links are kept in memory and are lost on restart ([ADR 0001](docs/adr/0001-in-memory-store.md)). Domain terms are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Run and test

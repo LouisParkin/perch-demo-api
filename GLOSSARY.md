@@ -19,3 +19,15 @@ _Avoid_: destination, long URL
 **Visit**:
 One time someone follows a **Link**'s **Code** and is redirected to its **Target**. Automated checks that only inspect the redirect are not Visits.
 _Avoid_: click, hit
+
+**Client**:
+Whoever is on the other end of the network connection a request arrives on, known only by that connection's IP address. Addresses a request claims to have been forwarded from are ignored.
+_Avoid_: user, caller, visitor
+
+**Window**:
+A minute that starts with a **Client**'s first request to follow a **Code** and during which that **Client**'s requests are counted against the **Rate limit**. The next request after a **Window** ends starts a new one.
+_Avoid_: period, interval, bucket
+
+**Rate limit**:
+The most requests a single **Client** may make to follow **Codes** within one **Window**. Requests over the limit are refused and are not **Visits**. Creating a **Link** and reading its details are not rate limited.
+_Avoid_: throttle, quota
