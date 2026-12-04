@@ -1,0 +1,4 @@
+[commands]
+test = 'go test ./...'
+build = 'go build ./...'
+lint = 'go vet ./...'
