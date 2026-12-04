@@ -160,7 +160,7 @@ func TestRefusedRequestsAreNotVisits(t *testing.T) {
 	}
 }
 
-func TestUnknownCodesUseTheBudgetAndAreRefusedOverTheLimit(t *testing.T) {
+func TestUnknownCodesCountAgainstTheRateLimitAndAreRefusedOverTheLimit(t *testing.T) {
 	h, _ := newLimitedHandler(t)
 
 	for i := 1; i <= 60; i++ {
@@ -176,7 +176,7 @@ func TestUnknownCodesUseTheBudgetAndAreRefusedOverTheLimit(t *testing.T) {
 	assertRefused(t, doFrom(t, h, clientA, http.MethodGet, "/nope123"))
 }
 
-func TestHeadRequestsUseTheBudgetButAreNotVisits(t *testing.T) {
+func TestHeadRequestsCountAgainstTheRateLimitButAreNotVisits(t *testing.T) {
 	h, _ := newLimitedHandler(t)
 	code := createLink(t, h, `{"target":"https://example.com"}`)
 

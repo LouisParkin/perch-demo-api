@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func TestNewClientsAreRefusedWhileTenThousandLiveClientsAreTracked(t *testing.T) {
@@ -18,7 +19,8 @@ func TestNewClientsAreRefusedWhileTenThousandLiveClientsAreTracked(t *testing.T)
 	}
 
 	newcomer := addr(10000)
-	if secs := assertRefused(t, doFrom(t, h, newcomer, http.MethodGet, "/"+code)); secs != 60 {
+	secs := assertRefused(t, doFrom(t, h, newcomer, http.MethodGet, "/"+code))
+	if secs != 60 {
 		t.Errorf("Retry-After = %d, want 60", secs)
 	}
 
@@ -26,7 +28,7 @@ func TestNewClientsAreRefusedWhileTenThousandLiveClientsAreTracked(t *testing.T)
 		t.Errorf("tracked client with the cap full: status = %d, want 302", rec.Code)
 	}
 
-	clock.Advance(60e9)
+	clock.Advance(time.Duration(secs) * time.Second)
 	if rec := doFrom(t, h, newcomer, http.MethodGet, "/"+code); rec.Code != http.StatusFound {
 		t.Errorf("new client after Retry-After: status = %d, want 302", rec.Code)
 	}

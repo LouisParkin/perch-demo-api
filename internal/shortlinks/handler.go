@@ -205,10 +205,10 @@ func (s *server) allowFollow(client string) (retryAfter int, allowed bool) {
 	w, tracked := s.windows[client]
 	if !tracked && len(s.windows) >= maxTrackedClients {
 		// Make room by dropping expired entries only: a live counter is never
-		// evicted, or an over-limit Client could get a fresh budget.
+		// evicted, or an over-limit Client could get a fresh Window.
 		earliest := now.Add(rateLimitWindow)
 		for c, cw := range s.windows {
-			if !now.Before(cw.start.Add(rateLimitWindow)) {
+			if windowEnded(cw, now) {
 				delete(s.windows, c)
 			} else if cw.start.Before(earliest) {
 				earliest = cw.start
@@ -218,7 +218,7 @@ func (s *server) allowFollow(client string) (retryAfter int, allowed bool) {
 			return retrySeconds(earliest.Add(rateLimitWindow).Sub(now)), false
 		}
 	}
-	if !tracked || !now.Before(w.start.Add(rateLimitWindow)) {
+	if !tracked || windowEnded(w, now) {
 		w = clientWindow{start: now}
 	}
 	if w.count >= rateLimit {
@@ -227,6 +227,11 @@ func (s *server) allowFollow(client string) (retryAfter int, allowed bool) {
 	w.count++
 	s.windows[client] = w
 	return 0, true
+}
+
+// windowEnded reports whether the Client's Window is over at now.
+func windowEnded(cw clientWindow, now time.Time) bool {
+	return !now.Before(cw.start.Add(rateLimitWindow))
 }
 
 // retrySeconds rounds a wait up to whole seconds, at least 1.

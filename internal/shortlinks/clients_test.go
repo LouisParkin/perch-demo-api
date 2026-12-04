@@ -13,7 +13,7 @@ const (
 	body    = `{"target":"https://example.com"}`
 )
 
-func TestClientsHaveIndependentBudgets(t *testing.T) {
+func TestClientsHaveIndependentRateLimits(t *testing.T) {
 	h, _ := newLimitedHandler(t)
 	code := createLink(t, h, body)
 
@@ -54,7 +54,7 @@ func TestIPv6AddressesInTheSamePrefixAreSeparateClients(t *testing.T) {
 	assertRefused(t, doFrom(t, h, b, http.MethodGet, "/"+code))
 }
 
-func TestTheSameIPOnDifferentPortsSharesOneBudget(t *testing.T) {
+func TestTheSameIPOnDifferentPortsSharesOneRateLimit(t *testing.T) {
 	h, _ := newLimitedHandler(t)
 	code := createLink(t, h, body)
 
@@ -103,7 +103,7 @@ func TestOtherRoutesStayAvailableToAClientOverTheLimit(t *testing.T) {
 	}
 }
 
-func TestOtherRoutesDoNotUseUpTheBudgetForFollowingCodes(t *testing.T) {
+func TestOtherRoutesDoNotUseUpTheRateLimitForFollowingCodes(t *testing.T) {
 	h, _ := newLimitedHandler(t)
 	code := createLink(t, h, body)
 
