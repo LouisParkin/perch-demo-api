@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -21,10 +23,25 @@ type link struct {
 	Visits int    `json:"visits"`
 }
 
+// The Rate limit: at most rateLimit requests to follow Codes per Client per
+// Window (see docs/adr/0002-per-client-fixed-window-rate-limit.md).
+const (
+	rateLimit       = 60
+	rateLimitWindow = time.Minute
+)
+
+// clientWindow is one Client's current Window and how many requests it has
+// counted so far.
+type clientWindow struct {
+	start time.Time
+	count int
+}
+
 type server struct {
-	mu    sync.Mutex
-	links map[string]*link
-	now   func() time.Time
+	mu      sync.Mutex
+	links   map[string]*link
+	windows map[string]clientWindow
+	now     func() time.Time
 }
 
 // Option configures NewHandler.
@@ -43,7 +60,7 @@ func WithClock(now func() time.Time) Option {
 // NewHandler returns the HTTP handler for the shortlinks API, backed by an
 // in-memory store (see docs/adr/0001-in-memory-store.md).
 func NewHandler(opts ...Option) http.Handler {
-	s := &server{links: map[string]*link{}, now: time.Now}
+	s := &server{links: map[string]*link{}, windows: map[string]clientWindow{}, now: time.Now}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -144,6 +161,12 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) visit(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	if retryAfter, allowed := s.allowFollow(clientKey(r)); !allowed {
+		s.mu.Unlock()
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusTooManyRequests, "too many requests")
+		return
+	}
 	l, ok := s.links[r.PathValue("code")]
 	var target string
 	if ok {
@@ -159,6 +182,35 @@ func (s *server) visit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// clientKey identifies the Client by the IP of the direct connection. Forwarding
+// headers are never read, because any Client can forge them.
+func clientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// allowFollow counts one request to follow a Code against the Client's Window.
+// If the request is over the Rate limit it returns false and the whole seconds
+// left in the Window, rounded up and at least 1. Callers must hold s.mu.
+func (s *server) allowFollow(client string) (retryAfter int, allowed bool) {
+	now := s.now()
+	w, tracked := s.windows[client]
+	if !tracked || !now.Before(w.start.Add(rateLimitWindow)) {
+		w = clientWindow{start: now}
+	}
+	if w.count >= rateLimit {
+		left := w.start.Add(rateLimitWindow).Sub(now)
+		secs := int((left + time.Second - 1) / time.Second)
+		return max(secs, 1), false
+	}
+	w.count++
+	s.windows[client] = w
+	return 0, true
 }
 
 func (s *server) linkDetails(w http.ResponseWriter, r *http.Request) {
