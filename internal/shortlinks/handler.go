@@ -28,6 +28,9 @@ type link struct {
 const (
 	rateLimit       = 60
 	rateLimitWindow = time.Minute
+
+	// maxTrackedClients bounds the Clients tracked at once.
+	maxTrackedClients = 10000
 )
 
 // clientWindow is one Client's current Window and how many requests it has
@@ -200,17 +203,35 @@ func clientKey(r *http.Request) string {
 func (s *server) allowFollow(client string) (retryAfter int, allowed bool) {
 	now := s.now()
 	w, tracked := s.windows[client]
+	if !tracked && len(s.windows) >= maxTrackedClients {
+		// Make room by dropping expired entries only: a live counter is never
+		// evicted, or an over-limit Client could get a fresh budget.
+		earliest := now.Add(rateLimitWindow)
+		for c, cw := range s.windows {
+			if !now.Before(cw.start.Add(rateLimitWindow)) {
+				delete(s.windows, c)
+			} else if cw.start.Before(earliest) {
+				earliest = cw.start
+			}
+		}
+		if len(s.windows) >= maxTrackedClients {
+			return retrySeconds(earliest.Add(rateLimitWindow).Sub(now)), false
+		}
+	}
 	if !tracked || !now.Before(w.start.Add(rateLimitWindow)) {
 		w = clientWindow{start: now}
 	}
 	if w.count >= rateLimit {
-		left := w.start.Add(rateLimitWindow).Sub(now)
-		secs := int((left + time.Second - 1) / time.Second)
-		return max(secs, 1), false
+		return retrySeconds(w.start.Add(rateLimitWindow).Sub(now)), false
 	}
 	w.count++
 	s.windows[client] = w
 	return 0, true
+}
+
+// retrySeconds rounds a wait up to whole seconds, at least 1.
+func retrySeconds(left time.Duration) int {
+	return max(int((left+time.Second-1)/time.Second), 1)
 }
 
 func (s *server) linkDetails(w http.ResponseWriter, r *http.Request) {
