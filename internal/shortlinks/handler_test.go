@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/LouisParkin/perch-demo-api/internal/shortlinks"
 )
@@ -289,5 +290,20 @@ func TestAHeadRequestIsNotAVisit(t *testing.T) {
 
 	if visits := decode(t, do(t, h, http.MethodGet, "/links/"+code, ""))["visits"]; visits != float64(0) {
 		t.Errorf("visits after a HEAD request = %v, want 0", visits)
+	}
+}
+
+func TestHandlerWithClockOptionBehavesNormally(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	h := shortlinks.NewHandler(shortlinks.WithClock(func() time.Time { return now }))
+
+	code := createLink(t, h, `{"target":"https://example.com/docs"}`)
+
+	rec := do(t, h, http.MethodGet, "/"+code, "")
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "https://example.com/docs" {
+		t.Errorf("Location = %q, want the Target", got)
 	}
 }

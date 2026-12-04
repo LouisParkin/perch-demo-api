@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"sync"
+	"time"
 )
 
 const maxBodyBytes = 16 << 10
@@ -23,12 +24,29 @@ type link struct {
 type server struct {
 	mu    sync.Mutex
 	links map[string]*link
+	now   func() time.Time
+}
+
+// Option configures NewHandler.
+type Option func(*server)
+
+// WithClock sets the clock the handler reads the time from. It defaults to
+// time.Now. A nil clock is ignored.
+func WithClock(now func() time.Time) Option {
+	return func(s *server) {
+		if now != nil {
+			s.now = now
+		}
+	}
 }
 
 // NewHandler returns the HTTP handler for the shortlinks API, backed by an
 // in-memory store (see docs/adr/0001-in-memory-store.md).
-func NewHandler() http.Handler {
-	s := &server{links: map[string]*link{}}
+func NewHandler(opts ...Option) http.Handler {
+	s := &server{links: map[string]*link{}, now: time.Now}
+	for _, opt := range opts {
+		opt(s)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
