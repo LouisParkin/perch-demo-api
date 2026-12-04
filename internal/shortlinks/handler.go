@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"sync"
+	"time"
 )
 
 const maxBodyBytes = 16 << 10
@@ -20,15 +23,50 @@ type link struct {
 	Visits int    `json:"visits"`
 }
 
+// The Rate limit: at most rateLimit requests to follow Codes per Client per
+// Window (see docs/adr/0002-per-client-fixed-window-rate-limit.md).
+const (
+	rateLimit       = 60
+	rateLimitWindow = time.Minute
+
+	// maxTrackedClients bounds the Clients tracked at once.
+	maxTrackedClients = 10000
+)
+
+// clientWindow is one Client's current Window and how many requests it has
+// counted so far.
+type clientWindow struct {
+	start time.Time
+	count int
+}
+
 type server struct {
-	mu    sync.Mutex
-	links map[string]*link
+	mu      sync.Mutex
+	links   map[string]*link
+	windows map[string]clientWindow
+	now     func() time.Time
+}
+
+// Option configures NewHandler.
+type Option func(*server)
+
+// WithClock sets the clock the handler reads the time from. It defaults to
+// time.Now. A nil clock is ignored.
+func WithClock(now func() time.Time) Option {
+	return func(s *server) {
+		if now != nil {
+			s.now = now
+		}
+	}
 }
 
 // NewHandler returns the HTTP handler for the shortlinks API, backed by an
 // in-memory store (see docs/adr/0001-in-memory-store.md).
-func NewHandler() http.Handler {
-	s := &server{links: map[string]*link{}}
+func NewHandler(opts ...Option) http.Handler {
+	s := &server{links: map[string]*link{}, windows: map[string]clientWindow{}, now: time.Now}
+	for _, opt := range opts {
+		opt(s)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -126,6 +164,12 @@ func (s *server) createLink(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) visit(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
+	if retryAfter, allowed := s.allowFollow(clientKey(r)); !allowed {
+		s.mu.Unlock()
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		writeError(w, http.StatusTooManyRequests, "too many requests")
+		return
+	}
 	l, ok := s.links[r.PathValue("code")]
 	var target string
 	if ok {
@@ -141,6 +185,58 @@ func (s *server) visit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// clientKey identifies the Client by the IP of the direct connection. Forwarding
+// headers are never read, because any Client can forge them.
+func clientKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// allowFollow counts one request to follow a Code against the Client's Window.
+// If the request is over the Rate limit it returns false and the whole seconds
+// left in the Window, rounded up and at least 1. Callers must hold s.mu.
+func (s *server) allowFollow(client string) (retryAfter int, allowed bool) {
+	now := s.now()
+	w, tracked := s.windows[client]
+	if !tracked && len(s.windows) >= maxTrackedClients {
+		// Make room by dropping expired entries only: a live counter is never
+		// evicted, or an over-limit Client could get a fresh Window.
+		earliest := now.Add(rateLimitWindow)
+		for c, cw := range s.windows {
+			if windowEnded(cw, now) {
+				delete(s.windows, c)
+			} else if cw.start.Before(earliest) {
+				earliest = cw.start
+			}
+		}
+		if len(s.windows) >= maxTrackedClients {
+			return retrySeconds(earliest.Add(rateLimitWindow).Sub(now)), false
+		}
+	}
+	if !tracked || windowEnded(w, now) {
+		w = clientWindow{start: now}
+	}
+	if w.count >= rateLimit {
+		return retrySeconds(w.start.Add(rateLimitWindow).Sub(now)), false
+	}
+	w.count++
+	s.windows[client] = w
+	return 0, true
+}
+
+// windowEnded reports whether the Client's Window is over at now.
+func windowEnded(cw clientWindow, now time.Time) bool {
+	return !now.Before(cw.start.Add(rateLimitWindow))
+}
+
+// retrySeconds rounds a wait up to whole seconds, at least 1.
+func retrySeconds(left time.Duration) int {
+	return max(int((left+time.Second-1)/time.Second), 1)
 }
 
 func (s *server) linkDetails(w http.ResponseWriter, r *http.Request) {
